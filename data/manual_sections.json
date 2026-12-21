@@ -1,0 +1,20 @@
+[
+  {
+    "section_id": "TEMP-001",
+    "title": "排气温度升高",
+    "content": "模拟手册：排气温度持续升高时，先检查冷却风道、环境温度和温度传感器读数，再评估润滑状态。任何检修都应由工程师确认。",
+    "source": "synthetic://air-compressor-manual/v1#TEMP-001"
+  },
+  {
+    "section_id": "COOL-002",
+    "title": "冷却系统检查",
+    "content": "模拟手册：冷却不足可能与风道阻塞、风扇异常或环境通风不良有关。检查前执行安全停机并确认无残余能量。",
+    "source": "synthetic://air-compressor-manual/v1#COOL-002"
+  },
+  {
+    "section_id": "VIB-003",
+    "title": "异常振动",
+    "content": "模拟手册：异常振动应结合安装基础、联轴器和历史维护记录判断，不应只依据单次传感器读数直接更换部件。",
+    "source": "synthetic://air-compressor-manual/v1#VIB-003"
+  }
+]

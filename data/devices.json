@@ -1,0 +1,16 @@
+[
+  {
+    "asset_id": "AC-001",
+    "model": "SIM-ATLAS-30",
+    "asset_type": "air_compressor",
+    "location": "simulated-plant-a",
+    "status": "running"
+  },
+  {
+    "asset_id": "AC-002",
+    "model": "SIM-ATLAS-45",
+    "asset_type": "air_compressor",
+    "location": "simulated-plant-b",
+    "status": "maintenance"
+  }
+]
