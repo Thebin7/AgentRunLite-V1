@@ -1,60 +1,105 @@
-# 03：pytest——先写行为预期，再写实现
+# 03｜让测试说明哪里出了错
 
-## 1. 三类最低测试
+[本周首页](README.md) · [上一篇 · 工具契约](02-tool-contracts.md) · [下一步 · 练习清单](exercises.md)
 
-每个工具至少覆盖：
+## 1. 第一次写测试，照这三个动作做
 
-| 类型 | 要回答的问题 |
-|---|---|
-| 正常测试 | 合法输入是否得到约定输出 |
-| 输入异常 | 缺字段、空字符串、越界、额外字段是否被拒绝 |
-| 业务异常 | 设备不存在、没有检索结果等业务分支是否符合约定 |
+pytest 会在本项目的 `test_*.py` 文件里收集以 `test_` 开头的测试函数。每条测试尽量讲清一个行为。下面用温度例子演示结构。这个场景已经有测试，阅读即可，无需再抄入仓库。
 
-边界值也很重要。例如 `top_k` 限定为 1～3，就应测试 1、3、0、4，而不是只测试 2。
+```python
+from agentrunlite.tools.example_temperature import (
+    TemperatureCheckInput,
+    classify_temperature,
+)
 
-## 2. 基本结构
+
+def test_warning_begins_at_60():
+    payload = TemperatureCheckInput(temperature_celsius=60)  # 准备
+    result = classify_temperature(payload)                  # 调用
+    assert result.status == "warning"                       # 核对
+```
+
+第一次写设备测试时可以导入 `from agentrunlite.tools.asset import AssetTool`。先准备一份合法字典，执行工具的 `run()`，再根据 [devices.json](../../data/devices.json) 逐项比较返回字段。不要调用被测函数来计算预期值。
+
+把原文件里的 `@pytest.mark.skip(...)` 和对应的占位函数一起替换成你自己的测试。只删装饰器会执行原来的 `raise NotImplementedError`，只在它后面追加新函数会留下跳过项。
+
+在仓库根目录运行，先确认 pytest 找到了你的函数。
+
+```powershell
+python -m pytest tests/week01/test_asset_tool.py --collect-only -q
+python -m pytest tests/week01/test_asset_tool.py -vv
+```
+
+## 2. 如何确认异常发生在预期的位置
 
 ```python
 import pytest
 from pydantic import ValidationError
 
-
-def test_valid_input():
-    result = some_function("AC-001")
-    assert result.asset_id == "AC-001"
+from agentrunlite.tools.example_temperature import TemperatureCheckInput
 
 
-def test_blank_input_is_rejected():
-    with pytest.raises(ValidationError):
-        some_function("   ")
+def test_invalid_temperature_is_rejected():
+    with pytest.raises(ValidationError) as caught:
+        TemperatureCheckInput(temperature_celsius=201)
+
+    assert caught.value.errors()[0]["loc"] == ("temperature_celsius",)
 ```
 
-测试断言应针对公开行为，不要无意义地断言私有变量或仅检查“没有报错”。
+把可能抛错的那次调用放进 `with`，其余准备工作放在外面。上面额外检查了错误来自哪个字段。用 `pytest.raises(Exception)` 会把导入、属性访问等意外错误也算成成功。
 
-## 3. 参数化减少重复
+**一种容易误判的情况**　输入模型还没声明任何字段时，`extra="forbid"` 可能把合法字段也拒绝掉。此时“多传一个字段会报错”的测试也能通过。先跑通正常输入，再只改变一个字段。必要时查看 `errors()` 中的 `loc` 和 `type`，确认实际失败原因。
+
+## 3. 什么时候用参数化
+
+当测试的动作和检查方法相同，只有输入与期望值不同，可以用 `pytest.mark.parametrize`。这段示例演示已有的两个分类边界。
 
 ```python
-@pytest.mark.parametrize("top_k", [0, 4, -1])
-def test_invalid_top_k(top_k):
-    with pytest.raises(ValidationError):
-        make_input(top_k=top_k)
+import pytest
+
+from agentrunlite.tools.example_temperature import (
+    TemperatureCheckInput,
+    classify_temperature,
+)
+
+
+@pytest.mark.parametrize(
+    ("temperature", "expected"),
+    [(59.9, "normal"), (60, "warning")],
+)
+def test_warning_boundary(temperature, expected):
+    payload = TemperatureCheckInput(temperature_celsius=temperature)
+    assert classify_temperature(payload).status == expected
 ```
 
-参数化适合相同行为的不同输入，不要为了少写几行而把多个无关行为塞进一个超长测试。
+pytest 会把每组参数当成一个独立用例。你可以直接在 [已有参数表](../../tests/week01/test_example_temperature.py) 中补上两个缺少的端点。无须再建一个重复的测试函数。
 
-## 4. 测试数据与独立性
+## 4. 从一条失败信息开始排查
 
-- 使用 `data/` 中固定的模拟数据，不依赖真实设备或外部 API；
-- 写工具测试应为每个测试创建独立实例，避免工单 ID 受执行顺序影响；
-- 不用真实当前时间、随机数或网络结果作为不稳定的测试预期；
-- 测试失败时先判断是实现错误还是预期错误，不要为了变绿随意修改标准答案。
+| 看到了什么 | 先检查什么 |
+|---|---|
+| `ERROR collecting` 或 `ModuleNotFoundError` | 确认当前位置、当前解释器、依赖与导入。可以用 `python -m pip show pydantic pytest` 核对环境 |
+| `SKIPPED` | 查看 `-ra` 输出，确认自己是否仍在运行占位测试 |
+| `ValidationError` | 看失败字段和原因，是缺少字段、未知字段、空白还是越界？检查错误来自输入还是输出 |
+| `NotImplementedError` | 从回溯找到抛错文件，区分测试占位和工具的未实现逻辑 |
+| `DID NOT RAISE` | 用例期待异常，但实际调用正常结束。核对输入、转换规则与该工具的业务约定 |
+| `AssertionError` | 对比预期值和实际值，回到先前写好的规则，判断该修实现还是修预期 |
 
-## 5. 练习
+## 5. 写工具要测试调用之间的关系
 
-为温度示例补充：
+读工具的每次结果通常可以单独核对。写工具还要检查上一次调用对下一次调用的影响。
 
-1. 60℃ 和 80℃ 两个边界测试；
-2. `temperature_celsius=201` 的输入异常测试；
-3. 额外字段 `unit="C"` 被拒绝的测试。
+- 在同一个测试里复用一个实例，依次尝试成功、失败、再次成功。通过返回的工单号检查中间的失败有没有消耗编号。
+- 另一个测试创建全新实例，验证它的第一次成功调用不依赖其他测试的运行顺序。
+- 尽量通过公开行为断言。若只检查私有变量 `_orders` 的长度，即使返回的工单号错误，也可能发现不了。
 
-然后为三个正式工具分别写出测试清单，再开始实现。学生测试文件初始带有 `skip`，完成相应测试后移除标记。
+## 6. 每个工具的收尾动作
+
+先单跑刚写的测试，再执行整个目录。学习途中，尚未开始的工具保留跳过是正常的。最终验收时三个工具都应实际运行。
+
+```powershell
+python -m pytest tests/week01/test_example_temperature.py -vv
+python -m pytest tests/week01 -vv -ra
+```
+
+完成 [练习 B](exercises.md#练习-b-温度端点)，再回到那条失败的 [设备查询测试](exercises.md#练习-c-设备查询)。

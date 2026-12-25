@@ -1,112 +1,142 @@
-# 01：Python 类型与 Pydantic
+# 01｜让工具在接收参数时发现错误
 
-## 1. 为什么普通字典不够
+[本周首页](README.md) · [下一篇 · 工具契约](02-tool-contracts.md)
 
-下面的代码能运行，但调用者很难知道必须传什么：
+**读完要能回答**　调用方传了 `"2"`、纯空白或多余字段，程序分别会怎样处理？哪条规则由你决定，哪条来自 Pydantic 的默认行为？
 
-```python
-def get_asset_info(payload: dict):
-    return payload["asset_id"]
-```
+## 1. 读懂仓库里的类型标注
 
-可能出现的问题包括：字段缺失、字段拼错、数字被传成字符串、额外字段被静默忽略，以及错误直到业务流程运行到一半才暴露。Agent 工具由模型间接调用，因此输入边界更应该尽早校验。
-
-Pydantic 的作用是把“约定”写成可执行代码：
+把下面示例放进同一个临时 Python 文件里，按顺序逐段添加并运行。每次运行前先预测结果。
 
 ```python
-from pydantic import BaseModel, ConfigDict, Field
+def describe_count(count: int) -> str:
+    return f"{count} 条记录"
 
-class GetAssetInfoInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    asset_id: str = Field(min_length=3, max_length=32, examples=["AC-001"])
+print(describe_count("两"))
 ```
 
-校验示例：
+`count: int` 表达期望的参数类型，`-> str` 表达返回类型。上面的函数仍能把字符串插入结果。收到来自 JSON 的参数时，需要代码实际检查它们。
+
+| 仓库中会遇到的写法 | 阅读方法 |
+|---|---|
+| `dict[str, Any]` | 键是字符串，值尚未约束，常见于刚读出的 JSON |
+| `list[ManualSection]` | 列表中每个元素都应符合片段模型 |
+| `Path \| None = None` | 可传路径，也可不传。这里的默认值允许省略参数 |
+| `Literal["normal", "warning", "critical"]` | 只允许列出的三个取值 |
+| `payload.asset_id` 和 `raw["asset_id"]` | 前者读取对象属性，后者按键访问字典 |
+
+## 2. 先做一次对照实验
+
+用“分页查询”练习校验，三个正式工具的模型留给你自己设计。两个模型接收相同的数据。请先预测每次调用能否成功，再看输出。
 
 ```python
-payload = GetAssetInfoInput.model_validate({"asset_id": "AC-001"})
-print(payload.asset_id)
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-GetAssetInfoInput.model_validate({"asset_id": "AC-001", "unexpected": 1})
-# 因 extra="forbid" 而抛出 ValidationError
+
+class LoosePage(BaseModel):
+    label: str = Field(min_length=1)
+    size: int = Field(default=1, ge=1, le=3)
+
+
+class CheckedPage(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    label: str = Field(min_length=1, max_length=12)
+    size: int = Field(default=1, ge=1, le=3)
+
+
+samples = [
+    {"label": "  振动  "},
+    {"label": "   "},
+    {"label": "振动", "size": "2"},
+    {"label": "振动", "size": 4},
+    {"label": "振动", "debug": True},
+]
+
+for model in (LoosePage, CheckedPage):
+    for raw in samples:
+        try:
+            result = model.model_validate(raw)
+            print(model.__name__, raw, "=>", result.model_dump())
+        except ValidationError as exc:
+            print(model.__name__, raw, "=>", [
+                (error["loc"], error["type"]) for error in exc.errors()
+            ])
 ```
 
-`extra="forbid"` 会拒绝未声明字段，适合工具输入：模型多传字段时尽早报错，而不是让系统猜测其含义。输出模型也可以使用同样约束，防止内部字段被意外暴露。
+观察四件事。
 
-## 2. 常用字段与约束
+1. **空白与空串。** 三个空格有长度。先去除首尾空白再检查最小长度，才能拒绝纯空白字符串。上面的配置会影响该模型的字符串字段。
+2. **未声明的字段。** 比较 `debug` 在两组输出里的去向。工具输入采用 `extra="forbid"`，让拼错或多传的字段尽早暴露。
+3. **数值转换。** 看看字符串 `"2"` 进入模型后是否还带引号。在临时文件里仅给 `CheckedPage.size` 的 `Field(...)` 增加 `strict=True`，再试一次。控制额外字段和控制类型转换是两个独立决策。
+4. **省略与越界。** `default=1` 决定省略时的值，`ge=1` 和 `le=3` 包含端点。再试试缺少 `label` 的输入，观察错误位置 `loc`。
 
-```python
-from pydantic import BaseModel, Field
-
-class RetrieveInput(BaseModel):
-    query: str = Field(min_length=1, max_length=200)
-    top_k: int = Field(default=1, ge=1, le=3)
-    include_archived: bool = False
-```
-
-需要区分：
-
-- `default=1`：调用方可以省略；
-- `...` 或不写默认值：必须提供；
-- `ge`／`le`：数值上下界；
-- `min_length`／`max_length`：字符串或集合长度限制；
-- 类型转换不代表可以放松业务校验，例如空字符串仍需要专门处理。
-
-建议字符串先去除首尾空白，再检查是否为空。可以使用 `field_validator`：
+若只有某个字段需要特殊处理，可以把检查写入该字段的 `@field_validator`。例如，某种标签禁止换行。这里的校验器接收已经完成基础校验的字符串。
 
 ```python
 from pydantic import BaseModel, field_validator
 
-class QueryInput(BaseModel):
-    query: str
 
-    @field_validator("query")
+class SingleLineLabel(BaseModel):
+    label: str
+
+    @field_validator("label")
     @classmethod
-    def query_must_not_be_blank(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("query must not be blank")
+    def reject_newlines(cls, value: str) -> str:
+        if "\n" in value or "\r" in value:
+            raise ValueError("label must fit on one line")
         return value
+
+
+print(SingleLineLabel(label="电机").label)
 ```
 
-## 3. 嵌套模型与输出边界
+## 3. 区分数据、模型与说明书
+
+继续在定义过 `CheckedPage` 和 `SingleLineLabel` 的环境里运行。
 
 ```python
-class ManualSection(BaseModel):
-    section_id: str
-    title: str
-    content: str
-    source: str
-
-class RetrieveOutput(BaseModel):
-    sections: list[ManualSection]
+page = CheckedPage.model_validate({"label": "  电机  "})
+print(page.label)
+print(page.model_dump())
+print(CheckedPage.model_json_schema())
+print(SingleLineLabel.model_json_schema())
 ```
 
-嵌套模型让返回结构可复用、可生成 JSON Schema，也方便后续 Agent Loop 将结果转成结构化消息。
+| 方法 | 本周用法 |
+|---|---|
+| `model_validate(raw)` | 把一次调用的输入交给模型，获得校验后的对象或异常 |
+| `model_dump()` | 把对象转成字典，方便比较字段和查看返回值 |
+| `model_json_schema()` | 导出结构说明，查看必填字段、长度、数值范围和额外字段策略 |
+
+在输出中找 `required`、`minimum`、`maximum` 和 `additionalProperties`。再问自己，单看导出的结构能否知道换行会被拒绝？自定义校验逻辑并不都会自动写入 JSON Schema。实际输入仍要运行验证。
+
+## 4. 输出中嵌套多个对象
 
 ```python
-schema = RetrieveInput.model_json_schema()
-print(schema)
+from pydantic import BaseModel
+
+
+class Reading(BaseModel):
+    channel: str
+    value: float
+
+
+class Snapshot(BaseModel):
+    readings: list[Reading]
+
+
+snapshot = Snapshot.model_validate(
+    {"readings": [{"channel": "A", "value": 25.5}]}
+)
+print(snapshot.readings[0].channel)
+print(snapshot.model_dump())
 ```
 
-后续真实模型工具调用通常需要名称、说明和 JSON Schema。本周先理解 Schema 的来源，不提前实现模型接入。
+把 `value` 换成无法解析为数字的字符串，查看错误位置是否包含列表索引。手册检索需要类似的结构，你还要考虑没有命中任何片段时怎样返回。
 
-## 4. dataclass 与 Pydantic 怎么选
+## 5. 合上示例
 
-- 普通内部值对象、简单教学代码：`dataclass` 足够；
-- API 边界、模型输出、工具输入输出、外部 JSON：优先 Pydantic；
-- 不要把所有类都无差别改成 Pydantic，核心原则是“边界校验”。
+完成 [练习 A](exercises.md#练习-a-报警输入)。如果卡住，先判断自己缺的是字段声明、字符串清理、范围校验还是异常处理，只回看相应段落。
 
-## 5. 小练习
-
-在不看答案的情况下完成：
-
-1. 定义 `AlarmInput`，包含 `asset_id: str`、`temperature_celsius: float`；
-2. 温度合理范围限定为 `-50` 到 `200`；
-3. `asset_id` 去除首尾空白，空字符串报错；
-4. 额外字段必须被拒绝；
-5. 分别构造一个合法输入、一个超温输入、一个额外字段输入并捕获 `ValidationError`；
-6. 调用 `model_json_schema()`，找出温度和 `asset_id` 的约束体现在哪里。
-
-完成后查看 `example_temperature.py` 的组织方式，但不要直接复制为正式设备工具。
+下一步读 [02 · 工具契约](02-tool-contracts.md)，看一份字典怎样穿过 `run()`。
